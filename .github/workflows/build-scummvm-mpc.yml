@@ -1,1 +1,193 @@
 
+# Builds ScummVM for the Akai MPC Live III (64-bit ARM Linux, glibc 2.39) and packages it as an
+# MPC launcher. Runs by itself when this file is added or changed, or on demand from the
+# Actions tab ("Run workflow").
+#
+# Output: a "ScummVM-MPC-Launcher" artifact. Unzip it to the root of a USB stick, so the stick
+# contains Launchers/ScummVM/. Put games in Launchers/ScummVM/games/.
+
+name: Build ScummVM for MPC Live III
+
+on:
+  push:
+    paths:
+      - ".github/workflows/build-scummvm-mpc.yml"
+  workflow_dispatch:
+    inputs:
+      scummvm_ref:
+        description: "ScummVM tag or branch (empty = latest release)"
+        required: false
+        default: ""
+      sdl_ref:
+        description: "SDL2 tag (empty = latest SDL 2 release)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    # Native 64-bit ARM machine. Debian 12 has glibc 2.36, older than the MPC's 2.39, so the
+    # result runs on the MPC.
+    runs-on: ubuntu-24.04-arm
+    container: debian:bookworm
+    timeout-minutes: 150
+
+    steps:
+      - name: Install build tools and libraries
+        run: |
+          set -eux
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git build-essential cmake pkg-config file binutils \
+            libdrm-dev libgbm-dev libegl-dev libgles-dev libasound2-dev libudev-dev \
+            zlib1g-dev libpng-dev libjpeg62-turbo-dev libfreetype-dev libfribidi-dev \
+            libvorbis-dev libflac-dev libmad0-dev libtheora-dev libfaad-dev \
+            libmpeg2-4-dev liba52-0.7.4-dev
+
+      - name: Pick versions
+        id: versions
+        run: |
+          set -eu
+          latest() {  # latest tag of $1 matching the extended regex $2
+            git ls-remote --tags --refs "$1" | sed 's#.*refs/tags/##' | grep -E "$2" | sort -V | tail -n 1
+          }
+          SCUMMVM_REF="${{ github.event.inputs.scummvm_ref }}"
+          SDL_REF="${{ github.event.inputs.sdl_ref }}"
+          [ -n "$SCUMMVM_REF" ] || SCUMMVM_REF=$(latest https://github.com/scummvm/scummvm '^v[0-9]+\.[0-9]+\.[0-9]+$')
+          [ -n "$SDL_REF" ] || SDL_REF=$(latest https://github.com/libsdl-org/SDL '^release-2\.[0-9]+\.[0-9]+$')
+          echo "ScummVM: $SCUMMVM_REF  SDL: $SDL_REF"
+          echo "scummvm=$SCUMMVM_REF" >> "$GITHUB_OUTPUT"
+          echo "sdl=$SDL_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Build SDL2 (KMS/DRM video, ALSA audio, no desktop window systems)
+        run: |
+          set -eux
+          git clone --depth 1 --branch "${{ steps.versions.outputs.sdl }}" https://github.com/libsdl-org/SDL sdl
+          # The MPC's own graphics and sound libraries (libdrm, libgbm, libEGL, libGLESv2, libasound,
+          # libudev) are loaded at run time (the *_SHARED options), so they match its GPU driver.
+          cmake -S sdl -B sdl/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/sdl2 \
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST=OFF -DSDL_TESTS=OFF \
+            -DSDL_KMSDRM=ON -DSDL_KMSDRM_SHARED=ON -DSDL_OPENGLES=ON -DSDL_OPENGL=OFF \
+            -DSDL_X11=OFF -DSDL_WAYLAND=OFF -DSDL_VULKAN=OFF -DSDL_DIRECTFB=OFF -DSDL_RPI=OFF \
+            -DSDL_ALSA=ON -DSDL_ALSA_SHARED=ON -DSDL_PULSEAUDIO=OFF -DSDL_PIPEWIRE=OFF \
+            -DSDL_JACK=OFF -DSDL_SNDIO=OFF -DSDL_LIBUDEV=ON -DSDL_DBUS=OFF -DSDL_IBUS=OFF
+          cmake --build sdl/build -j"$(nproc)"
+          cmake --install sdl/build
+          grep -E '#define SDL_VIDEO_DRIVER_KMSDRM ' /opt/sdl2/include/SDL2/SDL_config.h
+          grep -E '#define SDL_AUDIO_DRIVER_ALSA ' /opt/sdl2/include/SDL2/SDL_config.h
+
+      - name: Build ScummVM
+        run: |
+          set -eux
+          git clone --depth 1 --branch "${{ steps.versions.outputs.scummvm }}" https://github.com/scummvm/scummvm scummvm
+          cd scummvm
+          export PATH=/opt/sdl2/bin:$PATH PKG_CONFIG_PATH=/opt/sdl2/lib/pkgconfig
+          ./configure --enable-release --disable-debug
+          make -j"$(nproc)"
+          file scummvm
+
+      - name: Package as an MPC launcher
+        run: |
+          set -eux
+          OUT=$PWD/out/Launchers/ScummVM
+          mkdir -p "$OUT/bin" "$OUT/lib" "$OUT/share/themes" "$OUT/share/engine-data" "$OUT/games" "$OUT/saves"
+
+          cp scummvm/scummvm "$OUT/bin/scummvm"
+          strip "$OUT/bin/scummvm"
+          cp scummvm/gui/themes/*.zip scummvm/gui/themes/*.dat "$OUT/share/themes/" 2>/dev/null || true
+          cp -r scummvm/dists/engine-data/. "$OUT/share/engine-data/"
+          cp -L /opt/sdl2/lib/libSDL2-2.0.so.0 "$OUT/lib/"
+
+          # Bundle every library ScummVM needs except those the MPC already has (glibc, libstdc++,
+          # and the ones the MPC's own software uses, which are as new or newer there).
+          SKIP='^(ld-linux.*|libc\.so.*|libm\.so.*|libmvec.*|libpthread.*|libdl\.so.*|librt\.so.*|libresolv.*|libstdc\+\+.*|libgcc_s.*|libz\.so.*|libpng16.*|libfreetype.*|libasound.*|libdrm.*|libgbm.*|libEGL.*|libGLES.*|libudev.*|liblzma.*|libzstd.*|libSDL2.*)$'
+          LD_LIBRARY_PATH=/opt/sdl2/lib ldd "$OUT/bin/scummvm" | awk '/=>/ { print $3 }' | while read -r lib; do
+            base=$(basename "$lib")
+            if echo "$base" | grep -qE "$SKIP"; then echo "using the MPC's: $base"; else cp -Ln "$lib" "$OUT/lib/"; echo "bundled: $base"; fi
+          done
+          strip --strip-unneeded "$OUT"/lib/*.so* || true
+
+          # Refuse to package anything that needs a newer glibc or libstdc++ than the MPC has.
+          maxver() { for f in "$OUT/bin/scummvm" "$OUT"/lib/*; do objdump -T "$f" 2>/dev/null; done | grep -oE "$1"'_[0-9.]+' | sed "s/$1_//" | sort -uV | tail -n 1; }
+          G=$(maxver GLIBC); X=$(maxver GLIBCXX)
+          echo "needs glibc $G (MPC has 2.39), libstdc++ GLIBCXX $X (MPC has 3.4.32)"
+          [ "$(printf '%s\n2.39\n' "$G" | sort -V | tail -n 1)" = 2.39 ]
+          [ -z "$X" ] || [ "$(printf '%s\n3.4.32\n' "$X" | sort -V | tail -n 1)" = 3.4.32 ]
+
+          cat > "$OUT/launcher.json" <<'EOF'
+          {
+              "name": "ScummVM",
+              "file64": "run.sh"
+          }
+          EOF
+
+          cat > "$OUT/run.sh" <<'EOF'
+          #!/bin/sh
+          # ScummVM launcher for MPC Live III. Stops MPC, runs ScummVM, starts MPC again on exit.
+          # SAVE YOUR PROJECT FIRST: stopping MPC discards unsaved changes.
+          # Quit ScummVM from its own menu to get back to MPC.
+          DIR="${AZ0X_SCRIPT_SRCDIR:-$(pwd)}"
+          LOCK=/tmp/mpc-scummvm.lock
+          RUN=/tmp/scummvm-run
+          if ! mkdir "$LOCK" 2>/dev/null; then exit 0; fi
+          LOG="$DIR/launch-log.txt"
+          : > "$LOG" 2>/dev/null || LOG=/tmp/scummvm-launch-log.txt
+
+          MPC_STOPPED=0
+          finish() {
+            if [ "$MPC_STOPPED" = 1 ]; then echo "== restarting MPC ==" >> "$LOG"; systemctl start acvs >> "$LOG" 2>&1; fi
+            rm -rf "$RUN"
+            echo "== done $(date 2>/dev/null) ==" >> "$LOG"
+            sync
+            rmdir "$LOCK" 2>/dev/null
+          }
+          trap finish EXIT INT TERM HUP
+
+          echo "ScummVM launch $(date 2>/dev/null)" >> "$LOG"
+          # USB drives are mounted noexec: run the program and its libraries from /tmp (RAM).
+          rm -rf "$RUN"; mkdir -p "$RUN"
+          if ! cp -r "$DIR/bin" "$DIR/lib" "$RUN/" 2>> "$LOG"; then echo "copy to /tmp failed" >> "$LOG"; exit 1; fi
+          chmod -R 755 "$RUN"
+          mkdir -p "$DIR/saves" "$DIR/games"
+
+          # First run: settings for the Live III's portrait-mounted screen.
+          if [ ! -f "$DIR/scummvm.ini" ]; then
+            printf '[scummvm]\nfullscreen=true\nrotation_mode=90\nbrowser_lastpath=%s\n' "$DIR/games" > "$DIR/scummvm.ini"
+          fi
+
+          sync
+          MPC_STOPPED=1
+          systemctl stop acvs >> "$LOG" 2>&1
+          sleep 1
+
+          export HOME="$DIR" LD_LIBRARY_PATH="$RUN/lib"
+          export SDL_VIDEODRIVER=kmsdrm SDL_AUDIODRIVER=alsa AUDIODEV=plughw:0,0
+          "$RUN/bin/scummvm" --config="$DIR/scummvm.ini" --logfile="$DIR/scummvm-log.txt" \
+            --savepath="$DIR/saves" --themepath="$DIR/share/themes" --extrapath="$DIR/share/engine-data" \
+            --fullscreen >> "$LOG" 2>&1
+          echo "scummvm exit code: $?" >> "$LOG"
+          exit 0
+          EOF
+
+          cat > "$OUT/README.txt" <<EOF
+          ScummVM ${{ steps.versions.outputs.scummvm }} (SDL ${{ steps.versions.outputs.sdl }}) for MPC Live III, MPC 3.11+.
+
+          1. Unzip so the USB stick has Launchers/ScummVM/ at its root.
+          2. Put each game in its own folder under Launchers/ScummVM/games/.
+             Free games: https://www.scummvm.org/games/ (e.g. Beneath a Steel Sky).
+          3. Save your MPC project. Mode menu > launcher page > SCUMMVM.
+          4. In ScummVM, tap Add Game and pick the game's folder. Touch works as the mouse.
+          5. Quit from ScummVM's menu; MPC restarts by itself.
+
+          If something goes wrong, send launch-log.txt and scummvm-log.txt from this folder.
+          Delete scummvm.ini to reset the settings. Power-cycling the MPC always brings it back.
+          EOF
+
+          ls -la "$OUT" "$OUT/lib"
+          du -sh "$OUT"
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScummVM-MPC-Launcher
+          path: out
+          if-no-files-found: error
