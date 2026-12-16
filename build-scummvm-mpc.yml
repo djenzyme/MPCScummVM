@@ -1,0 +1,556 @@
+# Builds ScummVM for the Akai MPC Live III (64-bit ARM Linux, glibc 2.39) and packages it as an
+# MPC launcher. Runs by itself when this file is added or changed, or on demand from the
+# Actions tab ("Run workflow").
+#
+# ScummVM v2.9.1 by default (newer releases failed to load some games on the MPC).
+#
+# Output: a "ScummVM-MPC-Launcher" artifact. Unzip it to the root of a USB stick, so the stick
+# contains Launchers/ScummVM/. Put games in Launchers/ScummVM/games/.
+
+name: Build ScummVM for MPC Live III
+
+on:
+  push:
+    paths:
+      - ".github/workflows/build-scummvm-mpc.yml"
+  workflow_dispatch:
+    inputs:
+      scummvm_ref:
+        description: "ScummVM tag or branch (empty = latest release)"
+        required: false
+        default: "v2.9.1"
+      sdl_ref:
+        description: "SDL2 tag (empty = latest SDL 2 release)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    # Native 64-bit ARM machine. Debian 12 has glibc 2.36, older than the MPC's 2.39, so the
+    # result runs on the MPC.
+    runs-on: ubuntu-24.04-arm
+    container: debian:bookworm
+    timeout-minutes: 150
+
+    steps:
+      - name: Install build tools and libraries
+        run: |
+          set -eux
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git build-essential cmake pkg-config file binutils \
+            libdrm-dev libgbm-dev libegl-dev libgles-dev libasound2-dev libudev-dev \
+            zlib1g-dev libpng-dev libjpeg62-turbo-dev libfreetype-dev libfribidi-dev \
+            libvorbis-dev libflac-dev libmad0-dev libtheora-dev libfaad-dev \
+            libmpeg2-4-dev liba52-0.7.4-dev
+
+      - name: Pick versions
+        id: versions
+        run: |
+          set -eu
+          latest() {  # latest tag of $1 matching the extended regex $2
+            git ls-remote --tags --refs "$1" | sed 's#.*refs/tags/##' | grep -E "$2" | sort -V | tail -n 1
+          }
+          # v2.9.1 by default: DOTT (Mac) and Broken Sword failed to load on 2026.4.0.
+          SCUMMVM_REF="${{ github.event.inputs.scummvm_ref || 'v2.9.1' }}"
+          SDL_REF="${{ github.event.inputs.sdl_ref }}"
+          [ -n "$SCUMMVM_REF" ] || SCUMMVM_REF=$(latest https://github.com/scummvm/scummvm '^v[0-9]+\.[0-9]+\.[0-9]+$')
+          [ -n "$SDL_REF" ] || SDL_REF=$(latest https://github.com/libsdl-org/SDL '^release-2\.[0-9]+\.[0-9]+$')
+          echo "ScummVM: $SCUMMVM_REF  SDL: $SDL_REF"
+          echo "scummvm=$SCUMMVM_REF" >> "$GITHUB_OUTPUT"
+          echo "sdl=$SDL_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Build SDL2 (KMS/DRM video, ALSA audio, no desktop window systems)
+        run: |
+          set -eux
+          git clone --depth 1 --branch "${{ steps.versions.outputs.sdl }}" https://github.com/libsdl-org/SDL sdl
+          # The MPC's own graphics and sound libraries (libdrm, libgbm, libEGL, libGLESv2, libasound,
+          # libudev) are loaded at run time (the *_SHARED options), so they match its GPU driver.
+          cmake -S sdl -B sdl/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/sdl2 \
+            -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST=OFF -DSDL_TESTS=OFF \
+            -DSDL_KMSDRM=ON -DSDL_KMSDRM_SHARED=ON -DSDL_OPENGLES=ON -DSDL_OPENGL=OFF \
+            -DSDL_X11=OFF -DSDL_WAYLAND=OFF -DSDL_VULKAN=OFF -DSDL_DIRECTFB=OFF -DSDL_RPI=OFF \
+            -DSDL_ALSA=ON -DSDL_ALSA_SHARED=ON -DSDL_PULSEAUDIO=OFF -DSDL_PIPEWIRE=OFF \
+            -DSDL_JACK=OFF -DSDL_SNDIO=OFF -DSDL_LIBUDEV=ON -DSDL_DBUS=OFF -DSDL_IBUS=OFF
+          cmake --build sdl/build -j"$(nproc)"
+          cmake --install sdl/build
+          grep -E '#define SDL_VIDEO_DRIVER_KMSDRM ' /opt/sdl2/include/SDL2/SDL_config.h
+          grep -E '#define SDL_AUDIO_DRIVER_ALSA ' /opt/sdl2/include/SDL2/SDL_config.h
+
+      - name: Build ScummVM
+        run: |
+          set -eux
+          git clone --depth 1 --branch "${{ steps.versions.outputs.scummvm }}" https://github.com/scummvm/scummvm scummvm
+          cd scummvm
+          export PATH=/opt/sdl2/bin:$PATH PKG_CONFIG_PATH=/opt/sdl2/lib/pkgconfig
+          ./configure --enable-release --disable-debug
+          make -j"$(nproc)"
+          file scummvm
+
+      - name: Build the exit-button helper
+        run: |
+          set -eux
+          mkdir -p helper
+          cat > helper/mpc-exit-button.c <<'EOF'
+          /*
+           * mpc-exit-button: an exit control for ScummVM on the MPC Live III.
+           *
+           * Watches the MPC's own buttons (its internal USB MIDI control surface) and, when STOP is held
+           * for HOLD_MS, sends SIGTERM to ScummVM. SDL turns that into a quit event; with
+           * gui_return_to_launcher_at_exit=true ScummVM goes back to its launcher instead of quitting.
+           * Held in the launcher, ScummVM quits and the MPC software restarts.
+           * If STOP is still held after KILL_MS, ScummVM is force-killed (for a hung game).
+           *
+           * Usage: mpc-exit-button <scummvm pid> [note, default 0x51 = STOP] [hold ms, default 1000]
+           *
+           * Reads the buttons through the ALSA sequencer (shared, so other listeners don't block it),
+           * falling back to /dev/snd/midiC0D0. Logs the first notes it sees, so a different button can be
+           * picked by its note number. Exits when ScummVM exits.
+           *
+           * Freestanding (no libc), like kmstest. Build:
+           *   clang --target=aarch64-linux-gnu -O2 -ffreestanding -nostdlib -static \
+           *         -fno-stack-protector -fuse-ld=lld -o mpc-exit-button mpc-exit-button.c
+           * or natively on 64-bit ARM:
+           *   gcc -O2 -ffreestanding -nostdlib -static -no-pie -fno-stack-protector -o mpc-exit-button mpc-exit-button.c
+           */
+
+          typedef unsigned char u8;
+          typedef unsigned int u32;
+          typedef unsigned long long u64;
+          typedef long i64;
+
+          #if defined(__aarch64__)
+          enum { SYS_openat = 56, SYS_close = 57, SYS_read = 63, SYS_write = 64, SYS_ioctl = 29,
+                 SYS_ppoll = 73, SYS_kill = 129, SYS_clock_gettime = 113, SYS_exit_group = 94 };
+          static i64 sc6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
+            register i64 x8 __asm__("x8") = n;
+            register i64 x0 __asm__("x0") = a; register i64 x1 __asm__("x1") = b;
+            register i64 x2 __asm__("x2") = c; register i64 x3 __asm__("x3") = d;
+            register i64 x4 __asm__("x4") = e; register i64 x5 __asm__("x5") = f;
+            __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
+            return x0;
+          }
+          #elif defined(__x86_64__)   /* only for testing off-device */
+          enum { SYS_openat = 257, SYS_close = 3, SYS_read = 0, SYS_write = 1, SYS_ioctl = 16,
+                 SYS_ppoll = 271, SYS_kill = 62, SYS_clock_gettime = 228, SYS_exit_group = 231 };
+          static i64 sc6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
+            i64 r;
+            register i64 r10 __asm__("r10") = d; register i64 r8 __asm__("r8") = e; register i64 r9 __asm__("r9") = f;
+            __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+            return r;
+          }
+          #else
+          #error unsupported architecture
+          #endif
+
+          #define AT_FDCWD (-100)
+          #define O_RDONLY 0
+          #define O_RDWR 02
+          #define O_NONBLOCK 04000
+          #define O_CLOEXEC 02000000
+          #define POLLIN 1
+          #define SIGKILL 9
+          #define SIGTERM 15
+          #define ESRCH 3
+          #define EINTR 4
+          #define EAGAIN 11
+
+          /* Linux ioctl numbers (asm-generic layout, same on arm64 and x86_64) */
+          #define IOC(dir, type, nr, size) (((u32)(dir) << 30) | ((u32)(size) << 16) | ((u32)(type) << 8) | (u32)(nr))
+          #define IOR(t, n, s) IOC(2, t, n, sizeof(s))
+          #define IOW(t, n, s) IOC(1, t, n, sizeof(s))
+          #define IOWR(t, n, s) IOC(3, t, n, sizeof(s))
+
+          /* ------------------------------------------------- ALSA sequencer (from <sound/asequencer.h>) */
+          struct seq_addr { u8 client, port; };
+          struct seq_client_info {
+            int client; int type; char name[64]; u32 filter; u8 multicast_filter[8]; u8 event_filter[32];
+            int num_ports; int event_lost; int card; int pid; u32 midi_version; u32 group_filter; char reserved[48];
+          };
+          struct seq_port_info {
+            struct seq_addr addr; char name[64]; u32 capability; u32 type;
+            int midi_channels, midi_voices, synth_voices, read_use, write_use;
+            void *kernel; u32 flags; u8 time_queue, direction, ump_group; char reserved[57];
+          };
+          struct seq_port_subscribe {
+            struct seq_addr sender, dest; u32 voices, flags; u8 queue; u8 pad[3]; char reserved[64];
+          };
+          struct seq_event {             /* 28 bytes */
+            u8 type, flags; char tag; u8 queue; u32 time[2];
+            struct seq_addr source, dest;
+            union { struct { u8 channel, note, velocity, off_velocity; u32 duration; } note;
+                    struct { u32 len; void *ptr; } __attribute__((packed)) ext;
+                    u8 raw[12]; } data;
+          };
+          _Static_assert(sizeof(struct seq_event) == 28, "seq_event size");
+          _Static_assert(sizeof(struct seq_client_info) == 188, "client_info size");
+          _Static_assert(sizeof(struct seq_port_info) == 168, "port_info size");
+          _Static_assert(sizeof(struct seq_port_subscribe) == 80, "subscribe size");
+
+          #define SEQ_IOCTL_CLIENT_ID IOR('S', 0x01, int)
+          #define SEQ_IOCTL_SET_CLIENT_INFO IOW('S', 0x11, struct seq_client_info)
+          #define SEQ_IOCTL_CREATE_PORT IOWR('S', 0x20, struct seq_port_info)
+          #define SEQ_IOCTL_SUBSCRIBE_PORT IOW('S', 0x30, struct seq_port_subscribe)
+          #define SEQ_IOCTL_QUERY_NEXT_CLIENT IOWR('S', 0x51, struct seq_client_info)
+          #define SEQ_IOCTL_QUERY_NEXT_PORT IOWR('S', 0x52, struct seq_port_info)
+          #define CAP_READ (1u << 0)
+          #define CAP_WRITE (1u << 1)
+          #define CAP_SUBS_READ (1u << 5)
+          #define CAP_SUBS_WRITE (1u << 6)
+          #define CAP_NO_EXPORT (1u << 7)
+          #define PORT_TYPE_MIDI_GENERIC (1u << 1)
+          #define PORT_TYPE_APPLICATION (1u << 20)
+          #define EV_NOTEON 6
+          #define EV_NOTEOFF 7
+          #define EV_LENGTH_MASK (3 << 2)
+          #define EV_LENGTH_VARIABLE (1 << 2)
+          #define EXT_MASK 0xc0000000u
+
+          /* ------------------------------------------------------------------ helpers */
+          static void out(const char *s) { i64 n = 0; while (s[n]) n++; sc6(SYS_write, 2, (i64)s, n, 0, 0, 0); }
+          static void outnum(i64 v) {
+            char b[24]; int i = 23; b[i] = 0; int neg = v < 0; u64 u = neg ? (u64)(-v) : (u64)v;
+            do { b[--i] = '0' + u % 10; u /= 10; } while (u);
+            if (neg) b[--i] = '-';
+            out(b + i);
+          }
+          static void outhex(u32 v) { char b[5] = "0x00"; const char *h = "0123456789ABCDEF"; b[2] = h[(v >> 4) & 15]; b[3] = h[v & 15]; out(b); }
+          /* Compilers may emit calls to these even when freestanding. */
+          __attribute__((used)) void *memset(void *d, int c, unsigned long n) { volatile u8 *p = d; while (n--) *p++ = (u8)c; return d; }
+          __attribute__((used)) void *memcpy(void *d, const void *s, unsigned long n) { volatile u8 *a = d; const u8 *b = s; while (n--) *a++ = *b++; return d; }
+          static void zero(void *p, i64 n) { memset(p, 0, (unsigned long)n); }
+          static int contains(const char *s, const char *w) {
+            for (; *s; s++) { const char *a = s, *b = w; while (*a && *b && *a == *b) { a++; b++; } if (!*b) return 1; }
+            return 0;
+          }
+          static i64 parse(const char *s) {   /* decimal or 0x-hex */
+            i64 v = 0; int base = 10;
+            if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; s += 2; }
+            for (; *s; s++) {
+              int d = (*s >= '0' && *s <= '9') ? *s - '0' : (*s >= 'a' && *s <= 'f') ? *s - 'a' + 10 :
+                      (*s >= 'A' && *s <= 'F') ? *s - 'A' + 10 : 99;
+              if (d >= base) return -1;
+              v = v * base + d;
+            }
+            return v;
+          }
+          struct timespec64 { i64 sec, nsec; };
+          static i64 now_ms(void) { struct timespec64 t; sc6(SYS_clock_gettime, 1 /* MONOTONIC */, (i64)&t, 0, 0, 0, 0); return t.sec * 1000 + t.nsec / 1000000; }
+          static void finish(int code) { sc6(SYS_exit_group, code, 0, 0, 0, 0, 0); for (;;) {} }
+
+          /* ------------------------------------------------------------------ state */
+          static i64 target, exit_note = 0x51, hold_ms = 1000;
+          static const i64 kill_ms = 6000;
+          static int held, sent_term, sent_kill, logged;
+          static i64 pressed_at;
+
+          static void on_note(int channel, int note, int velocity) {
+            if (logged < 60) {
+              logged++;
+              out(velocity ? "press   " : "release "); out("ch "); outnum(channel + 1); out(" note "); outhex(note);
+              out("\n");
+            }
+            if (channel != 0 || note != exit_note) return;
+            if (velocity && !held) { held = 1; sent_term = sent_kill = 0; pressed_at = now_ms(); }
+            else if (!velocity) held = 0;
+          }
+
+          static void check_hold(void) {
+            if (!held) return;
+            i64 t = now_ms() - pressed_at;
+            if (!sent_term && t >= hold_ms) {
+              sent_term = 1;
+              out("exit button held: asking ScummVM to leave (back to launcher, or quit from the launcher)\n");
+              sc6(SYS_kill, target, SIGTERM, 0, 0, 0, 0);
+            }
+            if (!sent_kill && t >= kill_ms) {
+              sent_kill = 1;
+              out("exit button still held: force-quitting ScummVM\n");
+              sc6(SYS_kill, target, SIGKILL, 0, 0, 0, 0);
+            }
+          }
+
+          /* ------------------------------------------------------------------ sources */
+          static int open_seq(void) {
+            i64 fd = sc6(SYS_openat, AT_FDCWD, (i64)"/dev/snd/seq", O_RDWR | O_NONBLOCK | O_CLOEXEC, 0, 0, 0);
+            if (fd < 0) { out("sequencer: cannot open /dev/snd/seq ("); outnum(-fd); out(")\n"); return -1; }
+            int me = -1;
+            if (sc6(SYS_ioctl, fd, SEQ_IOCTL_CLIENT_ID, (i64)&me, 0, 0, 0) < 0 || me < 0) { out("sequencer: no client id\n"); goto fail; }
+
+            struct seq_client_info ci; zero(&ci, sizeof ci);
+            ci.client = me; ci.type = 1; /* user client */
+            const char *nm = "mpc-exit-button"; for (int i = 0; nm[i]; i++) ci.name[i] = nm[i];
+            sc6(SYS_ioctl, fd, SEQ_IOCTL_SET_CLIENT_INFO, (i64)&ci, 0, 0, 0);   /* cosmetic */
+
+            struct seq_port_info pi; zero(&pi, sizeof pi);
+            pi.addr.client = (u8)me;
+            for (int i = 0; nm[i]; i++) pi.name[i] = nm[i];
+            pi.capability = CAP_WRITE | CAP_SUBS_WRITE;
+            pi.type = PORT_TYPE_MIDI_GENERIC | PORT_TYPE_APPLICATION;
+            pi.midi_channels = 16;
+            if (sc6(SYS_ioctl, fd, SEQ_IOCTL_CREATE_PORT, (i64)&pi, 0, 0, 0) < 0) { out("sequencer: cannot create port\n"); goto fail; }
+            u8 myport = pi.addr.port;
+
+            int connected = 0;
+            zero(&ci, sizeof ci); ci.client = -1;
+            while (sc6(SYS_ioctl, fd, SEQ_IOCTL_QUERY_NEXT_CLIENT, (i64)&ci, 0, 0, 0) >= 0) {
+              ci.name[63] = 0;
+              /* Hardware clients only (card >= 0); skip the USB gadget (MIDI from a computer). */
+              if (ci.client != me && ci.card >= 0 && !contains(ci.name, "Gadget")) {
+                struct seq_port_info p; zero(&p, sizeof p);
+                p.addr.client = (u8)ci.client; p.addr.port = 255;   /* kernel adds 1 -> starts at 0 */
+                while (sc6(SYS_ioctl, fd, SEQ_IOCTL_QUERY_NEXT_PORT, (i64)&p, 0, 0, 0) >= 0) {
+                  p.name[63] = 0;
+                  if ((p.capability & (CAP_READ | CAP_SUBS_READ)) == (CAP_READ | CAP_SUBS_READ) && !(p.capability & CAP_NO_EXPORT)) {
+                    struct seq_port_subscribe s; zero(&s, sizeof s);
+                    s.sender = p.addr; s.dest.client = (u8)me; s.dest.port = myport;
+                    i64 r = sc6(SYS_ioctl, fd, SEQ_IOCTL_SUBSCRIBE_PORT, (i64)&s, 0, 0, 0);
+                    out("sequencer: "); out(r >= 0 ? "listening to " : "could not listen to ");
+                    out(ci.name); out(" / "); out(p.name); out(" ("); outnum(p.addr.client); out(":"); outnum(p.addr.port); out(")\n");
+                    if (r >= 0) connected++;
+                  }
+                }
+              }
+            }
+            if (!connected) { out("sequencer: found no MPC control-surface port\n"); goto fail; }
+            return (int)fd;
+          fail:
+            sc6(SYS_close, fd, 0, 0, 0, 0, 0);
+            return -1;
+          }
+
+          static void read_seq(int fd) {
+            static u8 buf[4096];
+            for (;;) {
+              i64 n = sc6(SYS_read, fd, (i64)buf, sizeof buf, 0, 0, 0);
+              if (n <= 0) return;
+              i64 off = 0;
+              while (off + (i64)sizeof(struct seq_event) <= n) {
+                struct seq_event *e = (struct seq_event *)(buf + off);
+                off += sizeof(struct seq_event);
+                if ((e->flags & EV_LENGTH_MASK) == EV_LENGTH_VARIABLE) off += e->data.ext.len & ~EXT_MASK;
+                if (e->type == EV_NOTEON) on_note(e->data.note.channel & 15, e->data.note.note & 127, e->data.note.velocity);
+                else if (e->type == EV_NOTEOFF) on_note(e->data.note.channel & 15, e->data.note.note & 127, 0);
+              }
+            }
+          }
+
+          static int open_raw(void) {
+            i64 fd = sc6(SYS_openat, AT_FDCWD, (i64)"/dev/snd/midiC0D0", O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0, 0, 0);
+            if (fd < 0) { out("raw MIDI: cannot open /dev/snd/midiC0D0 ("); outnum(-fd); out(")\n"); return -1; }
+            out("raw MIDI: listening to /dev/snd/midiC0D0\n");
+            return (int)fd;
+          }
+
+          static void read_raw(int fd) {
+            static int status, have, d1, in_sysex;
+            u8 buf[256];
+            for (;;) {
+              i64 n = sc6(SYS_read, fd, (i64)buf, sizeof buf, 0, 0, 0);
+              if (n <= 0) return;
+              for (i64 i = 0; i < n; i++) {
+                u8 b = buf[i];
+                if (b >= 0xF8) continue;                          /* real-time bytes */
+                if (b == 0xF0) { in_sysex = 1; continue; }
+                if (b == 0xF7) { in_sysex = 0; continue; }
+                if (b & 0x80) { in_sysex = 0; status = (b < 0xF0) ? b : 0; have = 0; continue; }
+                if (in_sysex || !status) continue;
+                int kind = status & 0xF0;
+                if (kind == 0xC0 || kind == 0xD0) continue;      /* one data byte: ignore */
+                if (!have) { d1 = b; have = 1; continue; }
+                have = 0;                                         /* running status: keep status */
+                if (kind == 0x90) on_note(status & 15, d1, b);
+                else if (kind == 0x80) on_note(status & 15, d1, 0);
+              }
+            }
+          }
+
+          /* ------------------------------------------------------------------ main */
+          struct pollfd { int fd; short events, revents; };
+
+          __attribute__((used)) void cstart(i64 *sp) {
+            int argc = (int)sp[0]; char **argv = (char **)(sp + 1);
+            if (argc < 2 || (target = parse(argv[1])) <= 0) { out("usage: mpc-exit-button <pid> [note] [hold_ms]\n"); finish(2); }
+            if (argc > 2) { i64 v = parse(argv[2]); if (v >= 0 && v < 128) exit_note = v; }
+            if (argc > 3) { i64 v = parse(argv[3]); if (v >= 100 && v < 60000) hold_ms = v; }
+            out("mpc-exit-button: hold note "); outhex((u32)exit_note); out(" (ch 1) for "); outnum(hold_ms);
+            out(" ms to leave the game; ScummVM pid "); outnum(target); out("\n");
+
+            int raw = 0, fd = open_seq();
+            if (fd < 0) { fd = open_raw(); raw = 1; }
+            if (fd < 0) out("no button input available: use ScummVM's own menus to quit\n");
+
+            for (;;) {
+              i64 r = sc6(SYS_kill, target, 0, 0, 0, 0, 0);
+              if (r == -ESRCH) { out("ScummVM has exited\n"); finish(0); }
+              struct timespec64 to = { 0, 50 * 1000000 };
+              if (fd >= 0) {
+                struct pollfd p = { fd, POLLIN, 0 };
+                i64 pr = sc6(SYS_ppoll, (i64)&p, 1, (i64)&to, 0, 8, 0);
+                if (pr > 0 && (p.revents & POLLIN)) { if (raw) read_raw(fd); else read_seq(fd); }
+                else if (pr > 0 && p.revents) { out("button input closed\n"); sc6(SYS_close, fd, 0, 0, 0, 0, 0); fd = -1; held = 0; }
+              } else {
+                sc6(SYS_ppoll, 0, 0, (i64)&to, 0, 8, 0);
+              }
+              check_hold();
+            }
+          }
+
+          #if defined(__aarch64__)
+          __asm__(".global _start\n_start:\n mov x29, #0\n mov x30, #0\n mov x0, sp\n and sp, x0, #-16\n bl cstart\n");
+          #else
+          __asm__(".global _start\n_start:\n xor %rbp, %rbp\n mov %rsp, %rdi\n and $-16, %rsp\n call cstart\n hlt\n");
+          #endif
+          EOF
+          gcc -O2 -ffreestanding -nostdlib -static -no-pie -fno-stack-protector \
+            -o helper/mpc-exit-button helper/mpc-exit-button.c
+          strip helper/mpc-exit-button
+          file helper/mpc-exit-button
+
+      - name: Package as an MPC launcher
+        run: |
+          set -eux
+          OUT=$PWD/out/Launchers/ScummVM
+          mkdir -p "$OUT/bin" "$OUT/lib" "$OUT/share/themes" "$OUT/share/engine-data" "$OUT/games" "$OUT/saves"
+
+          cp scummvm/scummvm "$OUT/bin/scummvm"
+          cp helper/mpc-exit-button "$OUT/bin/mpc-exit-button"
+          strip "$OUT/bin/scummvm"
+          cp scummvm/gui/themes/*.zip scummvm/gui/themes/*.dat "$OUT/share/themes/" 2>/dev/null || true
+          cp -r scummvm/dists/engine-data/. "$OUT/share/engine-data/"
+          cp -L /opt/sdl2/lib/libSDL2-2.0.so.0 "$OUT/lib/"
+
+          # Bundle every library ScummVM needs except those the MPC already has (glibc, libstdc++,
+          # and the ones the MPC's own software uses, which are as new or newer there).
+          SKIP='^(ld-linux.*|libc\.so.*|libm\.so.*|libmvec.*|libpthread.*|libdl\.so.*|librt\.so.*|libresolv.*|libstdc\+\+.*|libgcc_s.*|libz\.so.*|libpng16.*|libfreetype.*|libasound.*|libdrm.*|libgbm.*|libEGL.*|libGLES.*|libudev.*|liblzma.*|libzstd.*|libSDL2.*)$'
+          LD_LIBRARY_PATH=/opt/sdl2/lib ldd "$OUT/bin/scummvm" | awk '/=>/ { print $3 }' | while read -r lib; do
+            base=$(basename "$lib")
+            if echo "$base" | grep -qE "$SKIP"; then echo "using the MPC's: $base"; else cp -Ln "$lib" "$OUT/lib/"; echo "bundled: $base"; fi
+          done
+          strip --strip-unneeded "$OUT"/lib/*.so* || true
+
+          # Refuse to package anything that needs a newer glibc or libstdc++ than the MPC has.
+          maxver() { for f in "$OUT/bin/scummvm" "$OUT"/lib/*; do objdump -T "$f" 2>/dev/null; done | grep -oE "$1"'_[0-9.]+' | sed "s/$1_//" | sort -uV | tail -n 1; }
+          G=$(maxver GLIBC); X=$(maxver GLIBCXX)
+          echo "needs glibc $G (MPC has 2.39), libstdc++ GLIBCXX $X (MPC has 3.4.32)"
+          [ "$(printf '%s\n2.39\n' "$G" | sort -V | tail -n 1)" = 2.39 ]
+          [ -z "$X" ] || [ "$(printf '%s\n3.4.32\n' "$X" | sort -V | tail -n 1)" = 3.4.32 ]
+
+          cat > "$OUT/launcher.json" <<'EOF'
+          {
+              "name": "ScummVM",
+              "file64": "run.sh"
+          }
+          EOF
+
+          cat > "$OUT/run.sh" <<'EOF'
+          #!/bin/sh
+          # ScummVM launcher for MPC Live III. Stops MPC, runs ScummVM, starts MPC again on exit.
+          # SAVE YOUR PROJECT FIRST: stopping MPC discards unsaved changes.
+          #
+          # EXIT BUTTON: hold STOP for 1 second.
+          #   In a game          -> back to the ScummVM launcher (unsaved game progress is lost).
+          #   In the launcher    -> ScummVM quits and the MPC software starts again.
+          #   Still held at 6 s  -> ScummVM is force-quit (for a game that has hung).
+          DIR="${AZ0X_SCRIPT_SRCDIR:-$(pwd)}"
+          LOCK=/tmp/mpc-scummvm.lock
+          RUN=/tmp/scummvm-run
+
+          # Settings you can change.
+          ROTATION=270          # screen rotation; 90 shows the picture upside down on the Live III
+          EXIT_NOTE=0x51        # button note on channel 1 (0x51 = STOP); see launch-log.txt for others
+          EXIT_HOLD_MS=1000     # how long to hold it
+
+          if ! mkdir "$LOCK" 2>/dev/null; then exit 0; fi
+          LOG="$DIR/launch-log.txt"
+          : > "$LOG" 2>/dev/null || LOG=/tmp/scummvm-launch-log.txt
+
+          MPC_STOPPED=0
+          SVM=""
+          HELPER=""
+          finish() {
+            [ -n "$HELPER" ] && kill "$HELPER" 2>/dev/null
+            [ -n "$SVM" ] && kill "$SVM" 2>/dev/null
+            if [ "$MPC_STOPPED" = 1 ]; then echo "== restarting MPC ==" >> "$LOG"; systemctl start acvs >> "$LOG" 2>&1; fi
+            rm -rf "$RUN"
+            echo "== done $(date 2>/dev/null) ==" >> "$LOG"
+            sync
+            rmdir "$LOCK" 2>/dev/null
+          }
+          trap finish EXIT INT TERM HUP
+
+          # Set key=value in the [scummvm] section of an ini file (adds the key or section if missing).
+          set_ini() {
+            awk -v k="$1" -v v="$2" '
+              BEGIN { done = 0; insec = 0 }
+              /^\[/ { if (insec && !done) { print k "=" v; done = 1 } insec = ($0 == "[scummvm]"); print; next }
+              insec && index($0, k "=") == 1 { if (!done) { print k "=" v; done = 1 } next }
+              { print }
+              END { if (!done) { if (!insec) print "[scummvm]"; print k "=" v } }
+            ' "$3" > "$3.new" && mv "$3.new" "$3"
+          }
+
+          echo "ScummVM launch $(date 2>/dev/null)" >> "$LOG"
+          # USB drives and SD cards are mounted noexec: run the program and its libraries from /tmp (RAM).
+          rm -rf "$RUN"; mkdir -p "$RUN"
+          if ! cp -r "$DIR/bin" "$DIR/lib" "$RUN/" 2>> "$LOG"; then echo "copy to /tmp failed" >> "$LOG"; exit 1; fi
+          chmod -R 755 "$RUN"
+          mkdir -p "$DIR/saves" "$DIR/games"
+
+          INI="$DIR/scummvm.ini"
+          if [ ! -f "$INI" ]; then
+            printf '[scummvm]\nfullscreen=true\nbrowser_lastpath=%s\n' "$DIR/games" > "$INI"
+          fi
+          set_ini rotation_mode "$ROTATION" "$INI"
+          # Makes a quit request (the exit button) return to the launcher instead of closing ScummVM.
+          set_ini gui_return_to_launcher_at_exit true "$INI"
+
+          sync
+          MPC_STOPPED=1
+          systemctl stop acvs >> "$LOG" 2>&1
+          sleep 1
+
+          export HOME="$DIR" LD_LIBRARY_PATH="$RUN/lib"
+          export SDL_VIDEODRIVER=kmsdrm SDL_AUDIODRIVER=alsa AUDIODEV=plughw:0,0
+          "$RUN/bin/scummvm" --config="$INI" --logfile="$DIR/scummvm-log.txt" \
+            --savepath="$DIR/saves" --themepath="$DIR/share/themes" --extrapath="$DIR/share/engine-data" \
+            --fullscreen >> "$LOG" 2>&1 &
+          SVM=$!
+
+          if [ -x "$RUN/bin/mpc-exit-button" ]; then
+            "$RUN/bin/mpc-exit-button" "$SVM" "$EXIT_NOTE" "$EXIT_HOLD_MS" >> "$LOG" 2>&1 &
+            HELPER=$!
+          else
+            echo "bin/mpc-exit-button missing: no exit button" >> "$LOG"
+          fi
+
+          wait "$SVM"
+          echo "scummvm exit code: $?" >> "$LOG"
+          SVM=""
+          exit 0
+          EOF
+
+          cat > "$OUT/README.txt" <<EOF
+          ScummVM ${{ steps.versions.outputs.scummvm }} (SDL ${{ steps.versions.outputs.sdl }}) for MPC Live III, MPC 3.11+.
+
+          1. Unzip so the USB stick has Launchers/ScummVM/ at its root.
+          2. Put each game in its own folder under Launchers/ScummVM/games/.
+             Free games: https://www.scummvm.org/games/ (e.g. Beneath a Steel Sky).
+          3. Save your MPC project. Mode menu > launcher page > SCUMMVM.
+          4. In ScummVM, tap Add Game and pick the game's folder. Touch works as the mouse.
+          5. Hold STOP for 1 second to leave a game (back to the ScummVM launcher). Hold it again
+             in the launcher to quit; MPC restarts by itself. Held for 6 s it force-quits ScummVM.
+
+          If something goes wrong, send launch-log.txt and scummvm-log.txt from this folder.
+          Delete scummvm.ini to reset the settings. Power-cycling the MPC always brings it back.
+          EOF
+
+          ls -la "$OUT" "$OUT/lib"
+          du -sh "$OUT"
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScummVM-MPC-Launcher
+          path: out
+          if-no-files-found: error
