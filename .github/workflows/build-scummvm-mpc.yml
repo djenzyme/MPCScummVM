@@ -4,8 +4,11 @@
 #
 # ScummVM v2.9.1 by default (newer releases failed to load some games on the MPC).
 #
-# Output: a "ScummVM-MPC-Launcher" artifact. Unzip it to the root of a USB stick, so the stick
-# contains Launchers/ScummVM/. Put games in Launchers/ScummVM/games/.
+# Output: a "ScummVM-MPC-Launcher" artifact, and a GitHub Release (tag MPC_RELEASE below) when that
+# tag has no release yet. Unzip it to the root of the MPC's SD card, so the card contains
+# Launchers/ScummVM/. Put games in Launchers/ScummVM/games/.
+#
+# To publish a new release: change MPC_RELEASE and commit.
 
 name: Build ScummVM for MPC Live III
 
@@ -24,12 +27,16 @@ on:
         required: false
         default: ""
 
+env:
+  MPC_RELEASE: v1.1
+
 jobs:
   build:
     # Native 64-bit ARM machine. Debian 12 has glibc 2.36, older than the MPC's 2.39, so the
     # result runs on the MPC.
     runs-on: ubuntu-24.04-arm
-    container: debian:bookworm
+    # official Debian image via the AWS public mirror (Docker Hub rate-limits shared runners)
+    container: public.ecr.aws/docker/library/debian:bookworm
     timeout-minutes: 150
 
     steps:
@@ -461,10 +468,16 @@ jobs:
           ROTATION=270          # screen rotation; 90 shows the picture upside down on the Live III
           EXIT_NOTE=0x51        # button note on channel 1 (0x51 = STOP); see launch-log.txt for others
           EXIT_HOLD_MS=1000     # how long to hold it
+          LOGS=0                # 1 = write launch-log.txt and scummvm-log.txt (troubleshooting);
+                                # 0 = no logs, to spare the SD card
 
           if ! mkdir "$LOCK" 2>/dev/null; then exit 0; fi
-          LOG="$DIR/launch-log.txt"
-          : > "$LOG" 2>/dev/null || LOG=/tmp/scummvm-launch-log.txt
+          if [ "$LOGS" = 1 ]; then
+            LOG="$DIR/launch-log.txt"; SVMLOG="$DIR/scummvm-log.txt"
+            : > "$LOG" 2>/dev/null || LOG=/tmp/scummvm-launch-log.txt
+          else
+            LOG=/dev/null; SVMLOG=/dev/null
+          fi
 
           MPC_STOPPED=0
           SVM=""
@@ -481,6 +494,7 @@ jobs:
           trap finish EXIT INT TERM HUP
 
           # Set key=value in the [scummvm] section of an ini file (adds the key or section if missing).
+          # Works in RAM and only rewrites the file on the card when something changed.
           set_ini() {
             awk -v k="$1" -v v="$2" '
               BEGIN { done = 0; insec = 0 }
@@ -488,7 +502,9 @@ jobs:
               insec && index($0, k "=") == 1 { if (!done) { print k "=" v; done = 1 } next }
               { print }
               END { if (!done) { if (!insec) print "[scummvm]"; print k "=" v } }
-            ' "$3" > "$3.new" && mv "$3.new" "$3"
+            ' "$3" > /tmp/scummvm-ini.new || return
+            cmp -s /tmp/scummvm-ini.new "$3" || cp /tmp/scummvm-ini.new "$3"
+            rm -f /tmp/scummvm-ini.new
           }
 
           echo "ScummVM launch $(date 2>/dev/null)" >> "$LOG"
@@ -513,7 +529,7 @@ jobs:
 
           export HOME="$DIR" LD_LIBRARY_PATH="$RUN/lib"
           export SDL_VIDEODRIVER=kmsdrm SDL_AUDIODRIVER=alsa AUDIODEV=plughw:0,0
-          "$RUN/bin/scummvm" --config="$INI" --logfile="$DIR/scummvm-log.txt" \
+          "$RUN/bin/scummvm" --config="$INI" --logfile="$SVMLOG" \
             --savepath="$DIR/saves" --themepath="$DIR/share/themes" --extrapath="$DIR/share/engine-data" \
             --fullscreen >> "$LOG" 2>&1 &
           SVM=$!
@@ -534,7 +550,8 @@ jobs:
           cat > "$OUT/README.txt" <<EOF
           ScummVM ${{ steps.versions.outputs.scummvm }} (SDL ${{ steps.versions.outputs.sdl }}) for MPC Live III, MPC 3.11+.
 
-          1. Unzip so the USB stick has Launchers/ScummVM/ at its root.
+          1. Unzip so the MPC's SD card has Launchers/ScummVM/ at its root (not a USB stick:
+             USB sticks stall on every save).
           2. Put each game in its own folder under Launchers/ScummVM/games/.
              Free games: https://www.scummvm.org/games/ (e.g. Beneath a Steel Sky).
           3. Save your MPC project. Mode menu > launcher page > SCUMMVM.
@@ -542,7 +559,8 @@ jobs:
           5. Hold STOP for 1 second to leave a game (back to the ScummVM launcher). Hold it again
              in the launcher to quit; MPC restarts by itself. Held for 6 s it force-quits ScummVM.
 
-          If something goes wrong, send launch-log.txt and scummvm-log.txt from this folder.
+          No log files are written, to spare the SD card. If something goes wrong, set LOGS=1 at the top
+          of run.sh, try again and send launch-log.txt and scummvm-log.txt from this folder.
           Delete scummvm.ini to reset the settings. Power-cycling the MPC always brings it back.
           EOF
 
@@ -555,3 +573,35 @@ jobs:
           name: ScummVM-MPC-Launcher
           path: out
           if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ScummVM-MPC-Launcher
+          path: pkg
+      - name: Publish GitHub Release (MPC_RELEASE, if it has no release yet)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$MPC_RELEASE"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $tag already exists; change MPC_RELEASE to publish a new one."
+            exit 0
+          fi
+          chmod 755 pkg/Launchers/ScummVM/run.sh pkg/Launchers/ScummVM/bin/* 2>/dev/null || true
+          zipname="ScummVM-MPC-Live-III-$tag.zip"
+          (cd pkg && zip -qr "../$zipname" .)
+          ls -la "$zipname"
+          printf '%s\n' "ScummVM for the Akai MPC Live III (MPC 3.11+, Launchers enhancement)." "" \
+            "Unzip and copy Launchers/ScummVM/ to the root of the MPC's SD card (keep your scummvm.ini," \
+            "saves and games). Instructions: Launchers/ScummVM/README.txt." "" \
+            "$tag: no log files by default, to spare the SD card (LOGS=1 in run.sh turns them on);" \
+            "scummvm.ini is only rewritten when a setting changes." > notes.md
+          gh release create "$tag" "$zipname" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "ScummVM for MPC Live III $tag" --notes-file notes.md
