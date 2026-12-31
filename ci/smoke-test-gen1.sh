@@ -41,17 +41,19 @@ stop() { printf '\x90\x51\x7f' >&9; sleep "$1"; printf '\x90\x51\x00' >&9; }
 # keep only the newest pictures
 ( while sleep 0.2; do ls "$W/frames" | sort -t- -k2 | head -n -3 | (cd "$W/frames" && xargs -r rm -f); done ) & JANITOR=$!
 trap 'kill $JANITOR 2>/dev/null' EXIT
+running() { kill -0 "$(cat /tmp/mpc-test.pid)" 2>/dev/null; }
 settle() { # wait until the picture has not changed for 4 s (at most 120 s), then keep it as $1
-  local old= new= same=0 i
+  local old= new= f= same=0 i
   for i in $(seq 240); do
-    sleep 0.5; new=$(ls "$W/frames" | sort -t- -k2 | tail -n 1)
+    sleep 0.5; f=$(ls "$W/frames" | sort -t- -k2 | tail -n 1)
+    [ -z "$f" ] || new=$(md5sum < "$W/frames/$f" 2>/dev/null)   # menus are drawn again all the time: compare contents
     if [ -n "$new" ] && [ "$new" = "$old" ]; then same=$((same+1)); else same=0; fi
     [ $same -lt 8 ] || break; old=$new
+    running || fail "ScummVM is not running ($1)"
   done
   [ -n "$new" ] || fail "no picture ($1)"
-  cp "$W/frames/$new" "$W/shots/$1.bmp"; echo "picture $1: $new"
+  f=$(ls "$W/frames" | sort -t- -k2 | tail -n 2 | head -n 1); cp "$W/frames/$f" "$W/shots/$1.bmp"; echo "picture $1: $f"
 }
-running() { local p; p=$(cat /tmp/mpc-test.pid); kill -0 "$p" 2>/dev/null; }
 start() { : > "$W/systemctl.log"; rm -f "$W/frames/"*; sh "$L/run.sh" & echo $! > /tmp/mpc-test.pid; }
 ended() { local i; for i in $(seq 120); do running || return 0; sleep 0.5; done; return 1; }
 
