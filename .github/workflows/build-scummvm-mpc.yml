@@ -157,6 +157,7 @@ jobs:
           printf '%s\n' "ScummVM for standalone Akai MPCs (MPC 3.11+, Launchers enhancement)." "" \
             "Unzip and copy Launchers/ScummVM/ to the root of the MPC's SD card (keep your scummvm.ini," \
             "saves and games). Instructions: Launchers/ScummVM/README.txt." "" \
-            "$tag: also runs on first-generation (32-bit) MPCs. One package for both generations." > notes.md
+            "$tag: also runs on first-generation (32-bit) MPCs. One package for both generations." \
+            "Tested on the MPC One and the MPC Live III only." > notes.md
           gh release create "$tag" "$zipname" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "ScummVM for MPC $tag" --notes-file notes.md
